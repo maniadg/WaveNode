@@ -1,23 +1,43 @@
 """
 WaveNode — 2D Isotropic Quantum Harmonic Oscillator Visualiser
 ==============================================================
+
 Angular (polar) basis from arXiv:1705.06757 (Underwood 2018).
 
+We use the polar eigenbasis for the 2D isotropic oscillator in dimensionless
+units (ℏ = m = ω = 1):
+
   χ_{nd,ng}(η,φ) = exp[i(nd−ng)φ] · f_{nd,ng}(η) · χ₀₀(η)
+
+where η = √(x² + y²), φ = atan2(y,x), χ₀₀(η) = (1/√π) exp(−η²/2),
+and f_{nd,ng}(η) contains associated Laguerre polynomials.
+
+Time evolution is exact (energy eigenstates pick up Schrödinger phases):
+
   ψ(T) = Σ C_{nd,ng} exp[−i(nd+ng+1)T] χ_{nd,ng}
 
-PERIODICITY NOTE: All energy eigenvalues are integers, so ψ is exactly
-periodic with period 2π ≈ 6.28.  This is fundamental physics.
-The node dynamics (creation, annihilation, escape) within one period
-can be rich and complex — use slow speed to appreciate the full picture.
-The progress bar shows where you are in the current period.
+PERIODICITY NOTE:
+E_{nd,ng} = nd + ng + 1 ∈ ℤ, hence ψ is exactly periodic with period 2π.
+This is fundamental physics (not a numerical artifact).
+
+Nodes are detected by discrete phase winding on plaquettes:
+  q = round( (1/2π) ∮ ∇arg(ψ)·dl )
+Nonzero integer q indicates a quantised vortex / phase singularity.
+
+Important engineering note:
+This file is safe to `include("wavenode.jl")` in the REPL for testing,
+because the UI only launches when the file is run as a script:
+    julia --project=. wavenode.jl
 """
 
 using GLMakie, LinearAlgebra, Printf, Random, StatsBase
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Angular basis
+# Angular basis (radial + angular factor for 2D isotropic oscillator)
 # ─────────────────────────────────────────────────────────────────────────────
+
+# Associated Laguerre polynomial L_k^α(x) via stable recurrence.
+# For our application k, α are small (≤ ~8), so recurrence is reliable.
 function assoc_laguerre(k::Int, alpha::Int, x::Float64)
     k == 0 && return 1.0
     lp, lc = 1.0, 1.0 + alpha - x
@@ -28,6 +48,13 @@ function assoc_laguerre(k::Int, alpha::Int, x::Float64)
     return lc
 end
 
+# Radial factor f_{nd,ng}(η) in polar basis:
+#   f(η) = (-1)^k * sqrt(k!/(k+m)!) * η^m * L_k^m(η^2)
+# where k = min(nd,ng), m = |nd-ng|.
+#
+# Physics meaning:
+#   - m controls angular momentum: exp(i (nd-ng) φ)
+#   - k controls radial nodes through L_k^m
 function f_ndng(nd::Int, ng::Int, η::Float64)
     k = min(nd,ng);  m = abs(nd-ng)
     norm = sqrt(Float64(factorial(big(k))) / Float64(factorial(big(k+m))))
@@ -35,61 +62,154 @@ function f_ndng(nd::Int, ng::Int, η::Float64)
     return (isodd(k) ? -1.0 : 1.0) * norm * η^m * L
 end
 
+# Precompute basis contributions on a spatial grid.
+#
+# We precompute real and imaginary parts of:
+#   χ_{nd,ng}(x,y) = f_{nd,ng}(η) * χ00(η) * exp(i (nd-ng) φ)
+#
+# so later time evolution can be done by just summing:
+#   ψ(T) = Σ C_{nd,ng} e^{-i E T} χ_{nd,ng}(x,y)
+#
+# This is an exact eigenbasis evolution — no PDE time-stepping.
 function precompute_angular_basis(xs::Vector{Float64}, n_max::Int)
     N = length(xs);  M = n_max+1
     re = zeros(Float64, M, M, N, N)
     im_ = zeros(Float64, M, M, N, N)
+
+    # Ground-state radial factor χ00(η) = (1/√π) exp(-η^2/2)
     c0 = 1.0/sqrt(π)
+
     @inbounds for j in 1:N, i in 1:N
         x = xs[i]; y = xs[j]
-        η = sqrt(x^2+y^2);  φ = atan(y,x)
+        η = sqrt(x^2+y^2)
+        φ = atan(y,x)  # Julia atan(y,x) = atan2(y,x) = Arg(x + i y)
         g = c0 * exp(-η^2/2)
+
         for ng in 0:n_max, nd in 0:n_max
             nd+ng > n_max && continue
-            v = f_ndng(nd,ng,η) * g;  ph = (nd-ng)*φ
-            re[nd+1,ng+1,i,j] = v*cos(ph)
+
+            v  = f_ndng(nd,ng,η) * g
+            ph = (nd-ng)*φ
+
+            re[nd+1,ng+1,i,j]  = v*cos(ph)
             im_[nd+1,ng+1,i,j] = v*sin(ph)
         end
     end
     re, im_
 end
 
+# Build ψ(T) on the grid and output Born density |ψ|^2.
+#
+# Time evolution:
+#   Each term gets phase exp(-i E T) where E = nd+ng+1.
+#   Since E is integer, the full state is exactly periodic with period 2π.
 function born_density!(out, psi, re, im_, coeffs, T)
-    N = size(out,1);  fill!(psi, zero(ComplexF64))
+    N = size(out,1)
+    fill!(psi, zero(ComplexF64))
+
     for (nd,ng,C) in coeffs
+        # Schrödinger phase: exp(-i E T), with E = nd + ng + 1
         CF = C * exp(-im*Float64(nd+ng+1)*T)
         @inbounds for j in 1:N, i in 1:N
             psi[i,j] += CF * complex(re[nd+1,ng+1,i,j], im_[nd+1,ng+1,i,j])
         end
     end
-    @. out = abs2(psi);  out
+
+    @. out = abs2(psi)
+    out
 end
 
+# Node / vortex detection via discrete phase winding.
+#
+# For each grid plaquette, compute wrapped phase differences around the loop:
+#   w = Δθ00→10 + Δθ10→11 + Δθ11→01 + Δθ01→00
+# Then:
+#   charge q = round(w / 2π)
+#
+# Nonzero q indicates a quantised phase singularity (a “vortex” in ψ).
 function find_nodes(psi, xs; max_nodes=80)
-    N = size(psi,1);  nx=Float64[]; ny=Float64[]; nc=Int[]
-    m2 = maximum(abs2,psi);  m2 < 1e-20 && return nx,ny,nc
+    N = size(psi,1)
+    nx=Float64[]; ny=Float64[]; nc=Int[]
+
+    m2 = maximum(abs2,psi)
+    m2 < 1e-20 && return nx,ny,nc
+
+    # Threshold: ignore plaquettes where ψ is tiny everywhere (noise-suppression).
     thr = 0.001*m2
-    dph(a,b) = begin d=angle(b)-angle(a); d>π&&(d-=2π); d<-π&&(d+=2π); d end
+
+    # Wrapped phase difference in (-π, π]
+    dph(a,b) = begin
+        d = angle(b)-angle(a)
+        d>π  && (d -= 2π)
+        d<-π && (d += 2π)
+        d
+    end
+
     @inbounds for j in 1:N-1, i in 1:N-1
-        p00=psi[i,j]; p10=psi[i+1,j]; p11=psi[i+1,j+1]; p01=psi[i,j+1]
+        p00=psi[i,j];   p10=psi[i+1,j]
+        p11=psi[i+1,j+1]; p01=psi[i,j+1]
+
         max(abs2(p00),abs2(p10),abs2(p11),abs2(p01)) < thr && continue
-        w = dph(p00,p10)+dph(p10,p11)+dph(p11,p01)+dph(p01,p00)
-        ch = round(Int, w/(2π));  ch==0 && continue
-        push!(nx,(xs[i]+xs[i+1])/2); push!(ny,(xs[j]+xs[j+1])/2); push!(nc,ch)
+
+        w  = dph(p00,p10) + dph(p10,p11) + dph(p11,p01) + dph(p01,p00)
+        ch = round(Int, w/(2π))
+        ch==0 && continue
+
+        # Marker at plaquette centre (discrete detector ⇒ grid-cell resolution)
+        push!(nx,(xs[i]+xs[i+1])/2)
+        push!(ny,(xs[j]+xs[j+1])/2)
+        push!(nc,ch)
+
         length(nx)>=max_nodes && return nx,ny,nc
     end
+
     nx,ny,nc
 end
 
+# Random superposition:
+# - choose random (nd,ng) pairs (nd+ng ≤ nmax)
+# - assign random amplitude in [0,1) and random phase in [0,2π)
+# - normalize coefficients so Σ |C|^2 = 1
 function random_superposition(nmax, rng; n_terms=6)
     pairs = [(nd,ng) for nd in 0:nmax for ng in 0:nmax if nd+ng<=nmax]
     chosen = sample(rng, pairs, min(n_terms,length(pairs)); replace=false)
+
     cs = [(nd,ng,ComplexF64(rand(rng)*exp(im*2π*rand(rng)))) for (nd,ng) in chosen]
     tot = sqrt(sum(abs2(c) for (_,_,c) in cs))
     [(nd,ng,c/tot) for (nd,ng,c) in cs]
 end
 
+# Conservative default spatial extent as n grows.
+# The 2D oscillator spreads roughly like √(2(N+1)) in dimensionless units;
+# we pad to avoid truncating visible structure.
 safe_xmax(n) = ceil(sqrt(2.0*(n+1))*2+3)/2.0
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pointwise ψ evaluator (for Mathematica cross-checks)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# This computes ψ(x,y;T) directly from the analytic basis formula (no grid),
+# so you can compare against Mathematica's N[Ψ[...]] at the same (x,y,T).
+#
+# Conventions:
+#   Mathematica uses φ = ArcTan[x,y]  == atan2(y,x)
+#   Julia uses       φ = atan(y,x)    == atan2(y,x)
+#
+function psi_point_from_formula(x::Float64, y::Float64, T::Float64,
+                                coeffs::Vector{Tuple{Int,Int,ComplexF64}})
+    η = hypot(x,y)
+    φ = atan(y,x)
+
+    g = (1/sqrt(π)) * exp(-η^2/2)  # χ00(η)
+
+    s = 0.0 + 0.0im
+    for (nd,ng,C) in coeffs
+        v  = f_ndng(nd,ng,η) * g
+        χ  = v * exp(im*(nd-ng)*φ)
+        s += C * exp(-im*(nd+ng+1)*T) * χ
+    end
+    s
+end
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Application
@@ -117,14 +237,22 @@ function run_wavenode(; N_grid=300, n_max=4)
     dens_obs   = Observable(copy(density))
     cont_obs   = Observable(copy(density))
     peak_sm    = Ref(max(maximum(density),1e-9))
-    cr_obs     = Observable((0f0, Float32(peak_sm[])))
+
+    # Stable colorbar scale:
+    # We maintain a "reference maximum" that:
+    #   - rises quickly to capture peaks (fast EMA up)
+    #   - decays very slowly (slow EMA down)
+    # and we anchor the displayed colorbar scale to the maximum seen so far
+    # within the current state. This makes frames comparable scientifically.
+    ref_max    = Ref(max(maximum(density),1e-9))
+    cr_obs     = Observable((0f0, Float32(ref_max[])))
+
     npos_plus  = Observable(Point2f[])
     npos_minus = Observable(Point2f[])
     t_lbl      = Observable("T = 0.000   (0.000 × 2π)")
     prog_obs   = Observable(0.0)   # phase progress 0..1 within current period
 
-    # ── Layout: plot | colorbar | left-ctrl | right-ctrl ─────────────────────
-    # Column widths: plot fills remaining space; two ctrl columns fixed at 230px each.
+    # ── Layout (UI elements intentionally not over-commented) ─────────────────
     fig = Figure(size=(1700, 960), backgroundcolor=RGBf(0.05,0.05,0.08))
 
     Label(fig[1,1:4],
@@ -143,14 +271,17 @@ function run_wavenode(; N_grid=300, n_max=4)
     hm = heatmap!(ax, xs, xs, dens_obs; colormap=:inferno,
                   interpolate=true, colorrange=cr_obs)
     Colorbar(fig[2,2], hm; width=12, ticklabelcolor=:white,
-             label="|ψ|²", labelcolor=:white, colorrange=cr_obs, labelsize=14, ticklabelsize=13)
+             label="|ψ|²", labelcolor=:white, colorrange=cr_obs,
+             labelsize=14, ticklabelsize=13)
+
     contour!(ax, xs, xs, cont_obs; levels=12, color=RGBAf(1,1,1,0.3), linewidth=0.8)
+
     scatter!(ax, npos_plus;  color=:red,             markersize=13,
              strokecolor=:white, strokewidth=1.5, overdraw=true)
     scatter!(ax, npos_minus; color=RGBf(0.3,0.6,1.0), markersize=13,
              strokecolor=:white, strokewidth=1.5, overdraw=true)
 
-    # Period progress bar (thin coloured bar below the plot)
+    # Period progress bar (phase progress within exact 2π periodicity)
     ax_prog = Axis(fig[3,1]; height=14, backgroundcolor=RGBf(0.1,0.1,0.12),
                    xgridvisible=false, ygridvisible=false,
                    leftspinevisible=false, rightspinevisible=false,
@@ -159,21 +290,20 @@ function run_wavenode(; N_grid=300, n_max=4)
                    yticklabelsvisible=false, xticklabelsvisible=false,
                    limits=(0,1,0,1))
     rowsize!(fig.layout, 3, Fixed(20))
-    # background track
     poly!(ax_prog, [Point2f(0,0),Point2f(1,0),Point2f(1,1),Point2f(0,1)];
           color=RGBf(0.2,0.2,0.25), strokewidth=0)
-    # progress fill — rebuilt each frame via observable
+
     prog_bar_pts = @lift begin
         p = $prog_obs
         [Point2f(0,0), Point2f(p,0), Point2f(p,1), Point2f(0,1)]
     end
     poly!(ax_prog, prog_bar_pts; color=RGBf(0.3,0.6,1.0), strokewidth=0)
+
     Label(fig[3,2:4], @lift(@sprintf("period progress: %.1f%%", $prog_obs*100));
           fontsize=13, color=RGBf(0.5,0.7,1.0), halign=:left, tellwidth=false)
 
-    # ── Left control column: playback + random state ──────────────────────────
-    CW = 270   # control column width
-
+    # ── Left controls ─────────────────────────────────────────────────────────
+    CW = 270
     lc = fig[2,3] = GridLayout()
     colsize!(fig.layout, 3, Fixed(CW+10))
     lr = Ref(1); lnr!() = (r=lr[]; lr[]+=1; r)
@@ -220,7 +350,7 @@ function run_wavenode(; N_grid=300, n_max=4)
     Label(lc[lnr!(),1], terms_disp; color=RGBf(1.0,0.95,0.6), fontsize=12,
           halign=:left, tellwidth=false, justification=:left, word_wrap=true)
 
-    # ── Right control column: manual state + save/load ────────────────────────
+    # ── Right controls ────────────────────────────────────────────────────────
     rc = fig[2,4] = GridLayout()
     colsize!(fig.layout, 4, Fixed(CW+10))
     rr = Ref(1); rnr!() = (r=rr[]; rr[]+=1; r)
@@ -281,7 +411,7 @@ function run_wavenode(; N_grid=300, n_max=4)
                        width=CW, buttoncolor=RGBf(0.4,0.1,0.1))
 
     # ═══════════════════════════════════════════════════════════════════════════
-    # Helpers
+    # Helpers (state bookkeeping, normalization, save/load)
     # ═══════════════════════════════════════════════════════════════════════════
     max_pairs(nm) = (nm+1)*(nm+2)÷2
 
@@ -296,11 +426,17 @@ function run_wavenode(; N_grid=300, n_max=4)
             join(lines[1:10],"\n") * @sprintf("\n+%d more",length(lines)-10))
     end
 
+    # Enforce quantum-state normalization: Σ |C|^2 = 1.
+    # This ensures ψ is normalized if the basis states are normalized.
     function set_c!(nc)
         isempty(nc) && (coeffs[]=nc; upd_terms!(); return)
         tot = sqrt(sum(abs2(c) for (_,_,c) in nc))
         coeffs[] = tot<1e-12 ? nc : [(nd,ng,c/tot) for (nd,ng,c) in nc]
-        t_ref[]  = 0.0;  peak_sm[] = 1e-9;  upd_terms!()
+        # Reset time and scaling when a new state is loaded.
+        t_ref[]  = 0.0
+        peak_sm[] = 1e-9
+        ref_max[] = 1e-9
+        upd_terms!()
     end
 
     SFILE = joinpath(@__DIR__, "wavenode_states.txt")
@@ -330,7 +466,8 @@ function run_wavenode(; N_grid=300, n_max=4)
                 println(f,"TERM:$nd,$ng,$(abs(cv)),$(angle(cv)*180/π)")
             end
             println(f,"END")
-        end; refresh_menu!()
+        end
+        refresh_menu!()
     end
 
     function load_state!(idx)
@@ -346,15 +483,22 @@ function run_wavenode(; N_grid=300, n_max=4)
         end
         isempty(nc)&&return
         nm2=max(nm,maximum(nd for (nd,_,_) in nc),maximum(ng for (_,ng,_) in nc))
-        if nm2!=n_max_obs[]; rebuild!(nm2); n_max_obs[]=nm2
-            nmax_lbl[]=@sprintf("Max energy (nd+ng ≤): %d",nm2); end
+        if nm2!=n_max_obs[]
+            rebuild!(nm2)
+            n_max_obs[]=nm2
+            nmax_lbl[]=@sprintf("Max energy (nd+ng ≤): %d",nm2)
+        end
         set_c!(nc)
     end
 
     function delete_state!(idx)
         blks=parse_blocks(); (idx<1||idx>length(blks))&&return
         deleteat!(blks,idx)
-        open(SFILE,"w") do f; for b in blks, l in b; println(f,l); end; end
+        open(SFILE,"w") do f
+            for b in blks, l in b
+                println(f,l)
+            end
+        end
         refresh_menu!()
     end
 
@@ -402,8 +546,12 @@ function run_wavenode(; N_grid=300, n_max=4)
     end
 
     on(btn_full.clicks) do _
-        new_nm=rand(2:6); new_nt=rand(4:min(15,(new_nm+1)*(new_nm+2)÷2)); new_s=rand(1:999)
-        set_close_to!(sl_nmax,new_nm); set_close_to!(sl_nterms,new_nt); set_close_to!(sl_seed,new_s)
+        new_nm=rand(2:6)
+        new_nt=rand(4:min(15,(new_nm+1)*(new_nm+2)÷2))
+        new_s=rand(1:999)
+        set_close_to!(sl_nmax,new_nm)
+        set_close_to!(sl_nterms,new_nt)
+        set_close_to!(sl_seed,new_s)
     end
 
     on(btn_rph.clicks) do _
@@ -414,12 +562,13 @@ function run_wavenode(; N_grid=300, n_max=4)
 
     on(btn_addr.clicks) do _
         nm=n_max_obs[]
-        length(coeffs[]) >= max_pairs(nm) && return   # already at cap
+        length(coeffs[]) >= max_pairs(nm) && return
         existing = Set((nd,ng) for (nd,ng,_) in coeffs[])
-        available = [(nd,ng) for nd in 0:nm for ng in 0:nm if nd+ng<=nm && (nd,ng)∉existing]
+        available = [(nd,ng) for nd in 0:nm for ng in 0:nm if (nd+ng<=nm) && !((nd,ng) in existing)]
         isempty(available) && return
         nd_,ng_=available[rand(1:length(available))]
-        amp=0.5+rand()*4.5; ph=(rand()*720-360)*π/180
+        amp=0.5+rand()*4.5
+        ph=(rand()*720-360)*π/180
         set_c!(vcat(coeffs[],[(nd_,ng_,ComplexF64(amp*exp(im*ph)))]))
     end
 
@@ -433,16 +582,24 @@ function run_wavenode(; N_grid=300, n_max=4)
         amp=max(something(tryparse(Float64,a_s),1.0),0.001)
         ph =something(tryparse(Float64,p_s),0.0)*π/180
         nm2=max(nd_,ng_,n_max_obs[])
-        if nm2>n_max_obs[]; n_max_obs[]=nm2; nmax_lbl[]=@sprintf("Max energy (nd+ng ≤): %d",nm2); rebuild!(nm2); end
-        length(coeffs[]) >= max_pairs(n_max_obs[]) && return   # at cap
+        if nm2>n_max_obs[]
+            n_max_obs[]=nm2
+            nmax_lbl[]=@sprintf("Max energy (nd+ng ≤): %d",nm2)
+            rebuild!(nm2)
+        end
+        length(coeffs[]) >= max_pairs(n_max_obs[]) && return
         set_c!(vcat(coeffs[],[(nd_,ng_,ComplexF64(amp*exp(im*ph)))]))
     end
 
-    on(btn_clr.clicks) do _; coeffs[]=Tuple{Int,Int,ComplexF64}[]; terms_disp[]="(none)"; end
+    on(btn_clr.clicks) do _
+        coeffs[]=Tuple{Int,Int,ComplexF64}[]
+        terms_disp[]="(none)"
+    end
 
     on(btn_save.clicks) do _
         nm=tb_name.displayed_string[]; isempty(strip(nm))&&(nm=tb_name.stored_string[])
-        isempty(strip(nm))&&(nm="my-state"); save_state!(nm)
+        isempty(strip(nm))&&(nm="my-state")
+        save_state!(nm)
     end
 
     on(btn_load.clicks) do _
@@ -474,8 +631,14 @@ function run_wavenode(; N_grid=300, n_max=4)
         dens_obs[] = copy(density)
         any(>(1e-15),density) && (cont_obs[]=copy(density))
 
-        pk=maximum(density); peak_sm[]=0.92*peak_sm[]+0.08*pk
-        cr_obs[] = (0f0, Float32(max(peak_sm[],1e-6)))
+        pk=maximum(density)
+        if pk > peak_sm[]
+            peak_sm[] = 0.7*peak_sm[] + 0.3*pk
+        else
+            peak_sm[] = 0.9995*peak_sm[] + 0.0005*pk
+        end
+        ref_max[] = max(ref_max[], peak_sm[])
+        cr_obs[] = (0f0, Float32(max(ref_max[],1e-6)))
 
         nx,ny,nch = find_nodes(psi_field,xs)
         npos_plus[]  = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]>0]
@@ -490,6 +653,12 @@ function run_wavenode(; N_grid=300, n_max=4)
     fig
 end
 
-fig    = run_wavenode(; N_grid=300, n_max=4)
-screen = display(GLMakie.Screen(), fig)
-wait(screen)
+# ─────────────────────────────────────────────────────────────────────────────
+# Script entry point (ONLY runs when executing: julia wavenode.jl)
+# This prevents accidental multi-window launches when you do include(...).
+# ─────────────────────────────────────────────────────────────────────────────
+if abspath(PROGRAM_FILE) == @__FILE__
+    fig    = run_wavenode(; N_grid=300, n_max=4)
+    screen = display(GLMakie.Screen(), fig)
+    wait(screen)
+end
