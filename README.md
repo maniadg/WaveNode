@@ -2,6 +2,13 @@
 
 Real-time interactive visualiser for time-dependent superpositions of eigenstates of the **2D isotropic quantum harmonic oscillator**. Renders the Born density |ψ|², draws iso-probability contours, and detects **quantised phase vortices** via discrete winding number.
 
+
+|   |  |
+| ------------- | ------------- |
+| ![WaveNode — superposition state](assets/wavenode_preview.png) |  ![WaveNode — superposition state](assets/wavenode_preview_spider.png)
+
+
+
 ---
 
 ## Contents
