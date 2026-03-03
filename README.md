@@ -2,13 +2,9 @@
 
 Real-time interactive visualiser for time-dependent superpositions of eigenstates of the **2D isotropic quantum harmonic oscillator**. Renders the Born density |ψ|², draws iso-probability contours, and detects **quantised phase vortices** via discrete winding number.
 
-
 |   |  |
 | ------------- | ------------- |
 | ![WaveNode — superposition state](assets/wavenode_preview.png) |  ![WaveNode — superposition state](assets/wavenode_preview_spider.png)
-
-
-
 ---
 
 ## Contents
@@ -115,7 +111,7 @@ Coefficients are complex: $C = a\,e^{i\varphi}$. In the UI, **Amplitude** = $a$ 
 
 Nodes (phase vortices) are located by computing the discrete winding number on each grid plaquette:
 
-$$w = \sum_{\text{loop}} \Delta\theta, \qquad q = \operatorname{round}\!\left(\frac{w}{2\pi}\right)$$
+$$w = \sum_{\text{loop}} \Delta\theta, \qquad q = \left\lfloor\frac{w}{2\pi} + \frac{1}{2}\right\rfloor$$
 
 where each $\Delta\theta$ is the wrapped phase difference between adjacent corners. A non-zero integer $q$ signals a quantised vortex. Red markers indicate $q = +1$, blue markers $q = -1$. Node locations are accurate to one grid cell (~0.05 oscillator lengths at default resolution).
 
@@ -174,14 +170,14 @@ The analytic basis was cross-checked against an independent Mathematica implemen
 
 ### Convention note
 
-Both implementations use $\varphi = \operatorname{atan2}(y,x)$:
+Both implementations use $\varphi = \text{atan2}(y,x)$:
 
 | Environment | Expression |
 |---|---|
 | Julia | `atan(y, x)` |
 | Mathematica | `ArcTan[x, y]` |
 
-These are identical — both equal $\arg(x + iy)$.
+These are identical — both equal the angle of $x + iy$.
 
 ### Running the check
 
@@ -210,5 +206,4 @@ Agreement to all printed digits — the angular basis, Laguerre recurrence, and 
 - The colorbar scale uses an asymmetric EMA: it rises rapidly to new peaks and decays over ~2000 frames, keeping frames within a single state visually comparable.
 
 ---
-
-- Underwood (2018), [arXiv:1705.06757](https://arxiv.org/abs/1705.06757) was used as a reference throughout development
+- Underwood (2018), [arXiv:1705.06757](https://arxiv.org/abs/1705.06757) was used as reference material throughout development.
