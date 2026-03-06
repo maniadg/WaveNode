@@ -30,7 +30,8 @@ because the UI only launches when the file is run as a script:
     julia --project=. wavenode.jl
 """
 
-using GLMakie, LinearAlgebra, Printf, Random, StatsBase
+using GLMakie, LinearAlgebra, Printf, Random, StatsBase, VideoIO
+using Colors: RGB, N0f8
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Angular basis (radial + angular factor for 2D isotropic oscillator)
@@ -214,7 +215,7 @@ end
 # ─────────────────────────────────────────────────────────────────────────────
 # Application
 # ─────────────────────────────────────────────────────────────────────────────
-function run_wavenode(; N_grid=300, n_max=4)
+function run_wavenode(; N_grid=300, n_max=4) 
     XM = safe_xmax(8)
     xs = collect(range(-XM, XM, length=N_grid))
 
@@ -228,7 +229,7 @@ function run_wavenode(; N_grid=300, n_max=4)
     coeffs   = Ref(random_superposition(n_max, MersenneTwister(42); n_terms=6))
     t_ref    = Ref(0.0)
     running  = Observable(true)
-    speed    = Observable(0.008)   # very slow default: ~800 frames per period
+    speed    = Observable(0.01)   # very slow default: ~1000 frames per period
 
     density   = zeros(Float64,    N_grid, N_grid)
     psi_field = zeros(ComplexF64, N_grid, N_grid)
@@ -252,8 +253,8 @@ function run_wavenode(; N_grid=300, n_max=4)
     t_lbl      = Observable("T = 0.000   (0.000 × 2π)")
     prog_obs   = Observable(0.0)   # phase progress 0..1 within current period
 
-    # ── Layout (UI elements intentionally not over-commented) ─────────────────
-    fig = Figure(size=(1700, 960), backgroundcolor=RGBf(0.05,0.05,0.08))
+    # ── Layout  ─────────────────
+    fig = Figure(size=(1700, 960), backgroundcolor=RGBf(0.05,0.05,0.08)) # 1700, 960
 
     Label(fig[1,1:4],
           "WaveNode — 2D Isotropic Quantum Harmonic Oscillator";
@@ -343,6 +344,13 @@ function run_wavenode(; N_grid=300, n_max=4)
                        width=CW, buttoncolor=RGBf(0.1,0.3,0.5))
     btn_full  = Button(lc[lnr!(),1], label="Randomise everything",
                        width=CW, buttoncolor=RGBf(0.25,0.1,0.4))
+                       
+    btn_gif = Button(lc[lnr!(),1], label="[REC] Record GIF (1 period)",
+                  width=CW, buttoncolor=RGBf(0.1,0.25,0.1))
+    gif_lbl = Observable("idle")
+    Label(lc[lnr!(),1], gif_lbl; color=RGBf(0.5,0.9,0.5), fontsize=11,
+        halign=:left, tellwidth=false)
+    
 
     Label(lc[lnr!(),1], "Active terms:";
           color=:white, fontsize=13, halign=:left, font=:bold)
@@ -590,6 +598,45 @@ function run_wavenode(; N_grid=300, n_max=4)
         length(coeffs[]) >= max_pairs(n_max_obs[]) && return
         set_c!(vcat(coeffs[],[(nd_,ng_,ComplexF64(amp*exp(im*ph)))]))
     end
+
+
+    on(btn_gif.clicks) do _
+        running[] = false
+        btn_run_lbl[] = "Play"
+        gif_lbl[] = "recording..."
+
+        fps      = 30
+        n_frames = 120
+        t_start  = t_ref[]
+
+        @async begin
+            frames = Matrix{RGB{N0f8}}[]
+
+            for i in 1:n_frames
+                t_ref[] = t_start + (i-1) * (2π / n_frames)
+                c = coeffs[]; isempty(c) && break
+                born_density!(density, psi_field, re_ref[], im_ref[], c, t_ref[])
+                clamp!(density, 0.0, Inf)
+                dens_obs[] = copy(density)
+                cont_obs[] = copy(density)
+                nx, ny, nch = find_nodes(psi_field, xs)
+                npos_plus[]  = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]>0]
+                npos_minus[] = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]<0]
+                sleep(0.03)
+                frame = map(RGB{N0f8}, colorbuffer(fig))
+                push!(frames, frame)
+            end
+
+            gif_dir = joinpath(dirname(@__FILE__), "assets", "gifs")
+            mkpath(gif_dir)
+            gif_path = joinpath(gif_dir, "wavenode_$(round(Int, time())).mp4")
+            VideoIO.save(gif_path, frames; framerate=fps)
+            gif_lbl[] = "saved: $(basename(gif_path))"
+            running[] = true
+            btn_run_lbl[] = "|| Pause"
+        end
+    end
+
 
     on(btn_clr.clicks) do _
         coeffs[]=Tuple{Int,Int,ComplexF64}[]
