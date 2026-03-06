@@ -605,36 +605,52 @@ function run_wavenode(; N_grid=300, n_max=4)
         btn_run_lbl[] = "Play"
         gif_lbl[] = "recording..."
 
-        fps      = 30
-        n_frames = 120
+        gif_dir = joinpath(dirname(@__FILE__), "assets", "gifs")
+        mkpath(gif_dir)
+        gif_path = joinpath(gif_dir, "wavenode_$(round(Int, time())).mp4")
+
+        # Separate 4K figure for recording — no UI, just the plot
+        fig_rec = Figure(size=(3840, 2160), backgroundcolor=RGBf(0.05,0.05,0.08))
+        ax_rec  = Axis(fig_rec[1,1];
+                    backgroundcolor=:black,
+                    aspect=DataAspect(),
+                    xgridvisible=false, ygridvisible=false)
+        hidedecorations!(ax_rec)
+        hidespines!(ax_rec)
+
+        dens_rec = Observable(copy(density))
+        cont_rec = Observable(copy(density))
+        npos_plus_rec  = Observable(Point2f[])
+        npos_minus_rec = Observable(Point2f[])
+
+        heatmap!(ax_rec, xs, xs, dens_rec; colormap=:inferno,
+                colorrange=@lift((0f0, Float32(max($(cr_obs)[2], 1e-6)))))
+        contour!(ax_rec, xs, xs, cont_rec;
+                levels=16, color=RGBAf(1,1,1,0.25), linewidth=1.5)
+        scatter!(ax_rec, npos_plus_rec;  color=:red,
+                markersize=28, strokecolor=:white, strokewidth=3)
+        scatter!(ax_rec, npos_minus_rec; color=RGBf(0.3,0.6,1.0),
+                markersize=28, strokecolor=:white, strokewidth=3)
+
+        n_frames = 60
         t_start  = t_ref[]
 
-        @async begin
-            frames = Matrix{RGB{N0f8}}[]
-
-            for i in 1:n_frames
-                t_ref[] = t_start + (i-1) * (2π / n_frames)
-                c = coeffs[]; isempty(c) && break
-                born_density!(density, psi_field, re_ref[], im_ref[], c, t_ref[])
-                clamp!(density, 0.0, Inf)
-                dens_obs[] = copy(density)
-                cont_obs[] = copy(density)
-                nx, ny, nch = find_nodes(psi_field, xs)
-                npos_plus[]  = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]>0]
-                npos_minus[] = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]<0]
-                sleep(0.03)
-                frame = map(RGB{N0f8}, colorbuffer(fig))
-                push!(frames, frame)
-            end
-
-            gif_dir = joinpath(dirname(@__FILE__), "assets", "gifs")
-            mkpath(gif_dir)
-            gif_path = joinpath(gif_dir, "wavenode_$(round(Int, time())).mp4")
-            VideoIO.save(gif_path, frames; framerate=fps)
-            gif_lbl[] = "saved: $(basename(gif_path))"
-            running[] = true
-            btn_run_lbl[] = "|| Pause"
+        record(fig_rec, gif_path, 1:n_frames; framerate=24) do i
+            t_ref[] = t_start + (i-1) * (2π / n_frames)
+            c = coeffs[]
+            isempty(c) && return
+            born_density!(density, psi_field, re_ref[], im_ref[], c, t_ref[])
+            clamp!(density, 0.0, Inf)
+            dens_rec[] = copy(density)
+            cont_rec[] = copy(density)
+            nx, ny, nch = find_nodes(psi_field, xs)
+            npos_plus_rec[]  = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]>0]
+            npos_minus_rec[] = [Point2f(nx[k],ny[k]) for k in eachindex(nx) if nch[k]<0]
         end
+
+        gif_lbl[] = "saved: $(basename(gif_path))"
+        running[] = true
+        btn_run_lbl[] = "|| Pause"
     end
 
 
